@@ -108,10 +108,14 @@ def parse_hotkey(value):
     return tokens
 
 
-def validate_clipboard_hotkey(tokens, *target_hotkeys):
+def validate_trigger_hotkey(tokens):
     modifiers = set(HOTKEY_DISPLAY_ORDER)
     if len(tokens - modifiers) != 1 or not tokens & modifiers:
         raise ValueError("Use one key together with Command, Option, Control, or Shift.")
+
+
+def validate_clipboard_hotkey(tokens, *target_hotkeys):
+    validate_trigger_hotkey(tokens)
     if any(tokens <= hotkey or hotkey <= tokens for hotkey in target_hotkeys):
         raise ValueError("Choose a combination that does not overlap a target hotkey.")
 
@@ -360,6 +364,11 @@ class MacSender:
         if self.stop_event.is_set():
             return
 
+        # Build the keyboard-layout map on the main thread. Initializing it
+        # lazily inside pynput's event-tap thread can stop that listener when
+        # the first character key is pressed.
+        hotkey_characters_by_keycode()
+
         print(f"Forwarding Mac keyboard to {self.target_name}.", flush=True)
         if self.forward_mouse:
             print(f"Forwarding Mac mouse to {self.target_name}.", flush=True)
@@ -508,16 +517,19 @@ class MacGui(tk.Tk):
         config_clipboard_hotkey = self.config.get("clipboard_hotkey", DEFAULT_CLIPBOARD_HOTKEY)
         try:
             windows_hotkey_tokens = parse_hotkey(config_windows_hotkey)
+            validate_trigger_hotkey(windows_hotkey_tokens)
         except ValueError:
             config_windows_hotkey = DEFAULT_WINDOWS_HOTKEY
             windows_hotkey_tokens = parse_hotkey(DEFAULT_WINDOWS_HOTKEY)
         try:
             android_hotkey_tokens = parse_hotkey(config_android_hotkey)
+            validate_trigger_hotkey(android_hotkey_tokens)
         except ValueError:
             config_android_hotkey = DEFAULT_ANDROID_HOTKEY
             android_hotkey_tokens = parse_hotkey(DEFAULT_ANDROID_HOTKEY)
         try:
             android_rotate_hotkey_tokens = parse_hotkey(config_android_rotate_hotkey)
+            validate_trigger_hotkey(android_rotate_hotkey_tokens)
         except ValueError:
             config_android_rotate_hotkey = DEFAULT_ANDROID_ROTATE_HOTKEY
             android_rotate_hotkey_tokens = parse_hotkey(DEFAULT_ANDROID_ROTATE_HOTKEY)
@@ -550,6 +562,9 @@ class MacGui(tk.Tk):
         self.hotkey_listener = None
         self.hotkey_recorder = None
 
+        # The global listener can now do a cache-only lookup for modified text
+        # keys instead of calling macOS keyboard-layout APIs from its thread.
+        hotkey_characters_by_keycode()
         self.create_widgets()
         self.bind_config_saves()
         self.start_hotkey_listener()
@@ -671,9 +686,11 @@ class MacGui(tk.Tk):
         if target == "Android Phone":
             hotkey = parse_hotkey(self.android_hotkey_var.get())
             rotate_hotkey = parse_hotkey(self.android_rotate_hotkey_var.get())
+            validate_trigger_hotkey(rotate_hotkey)
         else:
             hotkey = parse_hotkey(self.windows_hotkey_var.get())
             rotate_hotkey = set()
+        validate_trigger_hotkey(hotkey)
 
         command = [
             sys.executable,
@@ -785,6 +802,7 @@ class MacGui(tk.Tk):
             self.android_rotate_hotkey_display_var,
             DEFAULT_ANDROID_ROTATE_HOTKEY,
             "Record Android Rotate Hotkey",
+            validate_trigger_hotkey,
         )
 
     def validate_gui_clipboard_hotkey(self, tokens):
@@ -793,6 +811,7 @@ class MacGui(tk.Tk):
         )
 
     def validate_target_hotkey(self, tokens):
+        validate_trigger_hotkey(tokens)
         validate_clipboard_hotkey(parse_hotkey(self.clipboard_hotkey_var.get()), tokens)
 
     def record_clipboard_hotkey(self):
@@ -1004,11 +1023,14 @@ def main():
             sys.exit(1)
         try:
             hotkey = parse_hotkey(args.hotkey)
+            validate_trigger_hotkey(hotkey)
         except ValueError as exc:
             print(f"Invalid hotkey: {exc}")
             sys.exit(1)
         try:
             rotate_hotkey = parse_hotkey(args.rotate_hotkey) if args.rotate_hotkey else set()
+            if rotate_hotkey:
+                validate_trigger_hotkey(rotate_hotkey)
         except ValueError as exc:
             print(f"Invalid rotate hotkey: {exc}")
             sys.exit(1)
