@@ -6,6 +6,7 @@ Tool chỉ đi một chiều:
 
 ```text
 Mac keyboard/mouse -> Windows PC
+Mac clipboard text -> Windows clipboard
 Mac keyboard/mouse -> Android Phone
 ```
 
@@ -104,6 +105,16 @@ Chuột mặc định được gửi sang Windows nhưng không bị chặn ở 
 Bạn có thể đổi từng hotkey bằng nút `Record`: bấm `Record`, nhấn tổ hợp phím muốn dùng, rồi bấm `Save`.
 Nếu bật `Auto Start`, lần sau mở app tool sẽ tự Start target đã dùng gần nhất, miễn là target đó đã có IP.
 
+## Gửi clipboard từ Mac sang Windows
+
+1. Mở receiver trên Windows và bấm **Start**.
+2. Sao chép văn bản trên Mac, bật target **Windows** rồi nhấn **⌘ + ⌥ + ⌃ + V**. Để có thể sao chép ngay trên Mac trong lúc đang kết nối, bỏ chọn **Block keys on Mac while forwarding** trước khi bật target.
+3. Khi log Windows báo **Windows clipboard updated.**, dán bằng **Ctrl + V** trong ứng dụng cần dùng.
+
+Để học hotkey khác, bấm **Record** ở dòng **Send clipboard to Windows**, nhấn một phím cùng ít nhất một phím bổ trợ, thả phím, rồi bấm **Save**. **Reset** đưa tổ hợp về mặc định. App lưu hotkey trên Mac và tự kết nối lại nếu bạn đang điều khiển thiết bị khi bấm **Record**.
+
+Mỗi lần nhấn chỉ gửi văn bản thuần Unicode, tối đa 1 MiB. Clipboard rỗng sẽ giữ nguyên nội dung đang có trên Windows.
+
 ## GUI trên Mac
 
 - `Windows PC IP`: IP của máy Windows, được lưu riêng.
@@ -157,6 +168,12 @@ python mac.py --send --host WINDOWS_IP
 
 ```bash
 python mac.py --send --host WINDOWS_IP --hotkey cmd+option+control+q
+```
+
+Đổi hotkey gửi clipboard sang Windows khi chạy CLI:
+
+```bash
+python mac.py --send --host WINDOWS_IP --clipboard-hotkey cmd+shift+v
 ```
 
 Đổi hotkey xoay Android khi chạy CLI:

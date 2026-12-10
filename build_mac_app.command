@@ -10,6 +10,16 @@ MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 ICONSET_DIR="$PWD/build/${APP_NAME}.iconset"
 
+if [ "${1:-}" = "--refresh-source" ]; then
+  if [ ! -f "$CONTENTS_DIR/Info.plist" ] || [ ! -d "$RESOURCES_DIR" ]; then
+    echo "Build ${APP_NAME}.app on macOS before refreshing its source."
+    exit 1
+  fi
+  cp "mac.py" "requirements.txt" "$RESOURCES_DIR/"
+  echo "Refreshed source: $APP_DIR"
+  exit 0
+fi
+
 if [ ! -f "icon.png" ]; then
   echo "Missing icon.png"
   exit 1

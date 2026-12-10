@@ -19,6 +19,9 @@ except ImportError:
 
 
 DEFAULT_PORT = "50505"
+MAX_CLIPBOARD_BYTES = 1024 * 1024
+# A JSON-escaped byte can occupy up to six characters on the wire.
+MAX_EVENT_CHARS = MAX_CLIPBOARD_BYTES * 6 + 128
 
 
 def safe_key(name):
@@ -132,9 +135,11 @@ class JsonLineReader:
         self.file = sock.makefile("r", encoding="utf-8", newline="\n")
 
     def read(self):
-        line = self.file.readline()
+        line = self.file.readline(MAX_EVENT_CHARS + 1)
         if not line:
             return None
+        if len(line) > MAX_EVENT_CHARS:
+            raise ValueError("Event exceeds the maximum size.")
         return json.loads(line)
 
     def close(self):
@@ -174,11 +179,49 @@ class WindowsReceiver:
             self.pressed_buttons.discard(button)
 
     def handle_event(self, event):
-        if event.get("device", "keyboard") == "mouse":
+        if not isinstance(event, dict):
+            return
+        device = event.get("device", "keyboard")
+        if device == "mouse":
             self.handle_mouse_event(event)
+        elif device == "keyboard":
+            self.handle_keyboard_event(event)
+        elif device == "clipboard" and event.get("action") == "set_text":
+            self.set_clipboard_text(event.get("text"))
+
+    def set_clipboard_text(self, text):
+        if not isinstance(text, str) or not text or "\0" in text:
+            return
+        try:
+            if len(text.encode("utf-8")) > MAX_CLIPBOARD_BYTES:
+                return
+
+            # Console input keeps the received text out of the PowerShell command.
+            script = (
+                "$ErrorActionPreference = 'Stop'; "
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
+                "$text = [Console]::In.ReadToEnd(); "
+                "[Windows.Forms.Clipboard]::SetText($text, [Windows.Forms.TextDataFormat]::UnicodeText)"
+            )
+            powershell = os.path.join(
+                os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+            )
+            windows_text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+            subprocess.run(
+                [powershell, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+                input=windows_text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=5,
+                check=True,
+            )
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            print("Could not update the Windows clipboard. Try the hotkey again.", flush=True)
             return
 
-        self.handle_keyboard_event(event)
+        print("Windows clipboard updated.", flush=True)
 
     def handle_keyboard_event(self, event):
         key = payload_to_key(event.get("key", {}))
@@ -228,7 +271,7 @@ class WindowsReceiver:
                 if event is None:
                     break
                 self.handle_event(event)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             print(f"Client disconnected: {exc}", flush=True)
         finally:
             self.release_all()

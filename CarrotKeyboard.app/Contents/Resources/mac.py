@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from functools import lru_cache
 from tkinter import messagebox, ttk
 
 try:
@@ -24,6 +25,8 @@ DEFAULT_HOTKEY = "cmd+option+control+q"
 DEFAULT_WINDOWS_HOTKEY = "cmd+option+control+w"
 DEFAULT_ANDROID_HOTKEY = "cmd+option+control+a"
 DEFAULT_ANDROID_ROTATE_HOTKEY = "cmd+option+control+r"
+DEFAULT_CLIPBOARD_HOTKEY = "cmd+option+control+v"
+MAX_CLIPBOARD_BYTES = 1024 * 1024
 CONFIG_PATH = os.path.join(
     os.path.expanduser("~"),
     "Library",
@@ -42,6 +45,7 @@ HOTKEY_ALIASES = {
     "option": "alt",
     "escape": "esc",
     "return": "enter",
+    "+": "plus",
 }
 
 MODIFIER_BASE_NAMES = {
@@ -64,6 +68,7 @@ HOTKEY_DISPLAY = {
     "enter": "Enter",
     "space": "Space",
     "tab": "Tab",
+    "plus": "+",
 }
 
 HOTKEY_DISPLAY_ORDER = ("cmd", "alt", "ctrl", "shift")
@@ -94,11 +99,21 @@ def normalize_hotkey_token(token):
 
 
 def parse_hotkey(value):
+    if not isinstance(value, str):
+        raise ValueError("Hotkey must be text.")
     tokens = {normalize_hotkey_token(part) for part in value.split("+")}
     tokens.discard("")
     if not tokens:
         raise ValueError("Hotkey cannot be empty.")
     return tokens
+
+
+def validate_clipboard_hotkey(tokens, *target_hotkeys):
+    modifiers = set(HOTKEY_DISPLAY_ORDER)
+    if len(tokens - modifiers) != 1 or not tokens & modifiers:
+        raise ValueError("Use one key together with Command, Option, Control, or Shift.")
+    if any(tokens <= hotkey or hotkey <= tokens for hotkey in target_hotkeys):
+        raise ValueError("Choose a combination that does not overlap a target hotkey.")
 
 
 def format_hotkey(tokens):
@@ -113,10 +128,22 @@ def serialize_hotkey(tokens):
     return "+".join(ordered)
 
 
+@lru_cache(maxsize=1)
+def hotkey_characters_by_keycode():
+    if sys.platform != "darwin":
+        return {}
+    from pynput._util.darwin import keycode_context, keycode_to_string
+
+    # Use the unmodified layout so Option and Control do not change the saved shortcut.
+    with keycode_context() as context:
+        return {keycode: keycode_to_string(context, keycode) for keycode in range(128)}
+
+
 def key_to_hotkey_token(key):
     if isinstance(key, keyboard.KeyCode):
-        if key.char:
-            return key.char.lower()
+        char = hotkey_characters_by_keycode().get(key.vk) or key.char
+        if char and char.isprintable():
+            return "space" if char == " " else normalize_hotkey_token(char)
         if key.vk is not None:
             return f"vk:{key.vk}"
         return None
@@ -125,34 +152,6 @@ def key_to_hotkey_token(key):
     if not name:
         return None
     return normalize_hotkey_token(name)
-
-
-def tk_keysym_to_hotkey_token(keysym):
-    token = normalize_hotkey_token(keysym)
-    if token in {"alt_l", "alt_r", "cmd_l", "cmd_r", "ctrl_l", "ctrl_r", "shift_l", "shift_r"}:
-        return MODIFIER_BASE_NAMES[token]
-
-    tk_aliases = {
-        "command": "cmd",
-        "meta_l": "cmd",
-        "meta_r": "cmd",
-        "super_l": "cmd",
-        "super_r": "cmd",
-        "control_l": "ctrl",
-        "control_r": "ctrl",
-        "option_l": "alt",
-        "option_r": "alt",
-        "alt_l": "alt",
-        "alt_r": "alt",
-        "shift_l": "shift",
-        "shift_r": "shift",
-        "return": "enter",
-        "escape": "esc",
-    }
-    token = tk_aliases.get(token, token)
-    if len(token) == 1:
-        return token.lower()
-    return token
 
 
 def get_screen_size():
@@ -190,6 +189,7 @@ class MacSender:
         hotkey,
         target_name,
         rotate_hotkey=None,
+        clipboard_hotkey=None,
     ):
         self.host = host
         self.port = int(port)
@@ -199,6 +199,9 @@ class MacSender:
         self.hotkey = hotkey
         self.target_name = target_name
         self.rotate_hotkey = rotate_hotkey or set()
+        self.clipboard_hotkey = (clipboard_hotkey or set()) if target_name == "Windows PC" else set()
+        self.clipboard_trigger = None
+        self.clipboard_requested = threading.Event()
         self.sock = None
         self.send_lock = threading.Lock()
         self.stop_event = threading.Event()
@@ -210,8 +213,10 @@ class MacSender:
     def connect(self):
         while not self.stop_event.is_set():
             try:
-                self.sock = socket.create_connection((self.host, self.port), timeout=5)
-                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock = socket.create_connection((self.host, self.port), timeout=5)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                with self.send_lock:
+                    self.sock = sock
                 print(f"Connected to {self.target_name} at {self.host}:{self.port}", flush=True)
                 return
             except OSError as exc:
@@ -219,25 +224,52 @@ class MacSender:
                 time.sleep(RECONNECT_DELAY)
 
     def send_json(self, data):
-        if self.sock is None:
-            return
-
         line = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
-        try:
-            with self.send_lock:
+        with self.send_lock:
+            if self.sock is None:
+                return False
+            try:
                 self.sock.sendall(line.encode("utf-8"))
-        except OSError:
-            print("Connection lost. Reconnecting...", flush=True)
-            self.close_socket()
-            self.connect()
+                return True
+            except OSError:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+
+        print("Connection lost. Reconnecting...", flush=True)
+        self.connect()
+        return False
 
     def close_socket(self):
-        if self.sock is not None:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-        self.sock = None
+        with self.send_lock:
+            if self.sock is not None:
+                try:
+                    self.sock.close()
+                except OSError:
+                    pass
+                self.sock = None
+
+    def send_clipboard(self):
+        try:
+            from AppKit import NSPasteboard, NSPasteboardTypeString
+
+            text = NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString)
+            if not text:
+                print("Mac clipboard has no text to send.", flush=True)
+                return
+            if "\0" in text or len(text.encode("utf-8")) > MAX_CLIPBOARD_BYTES:
+                print("Clipboard text must be at most 1 MiB and contain no NUL characters.", flush=True)
+                return
+        except Exception:
+            print("Could not read text from the Mac clipboard.", flush=True)
+            return
+
+        if self.send_json({"device": "clipboard", "action": "set_text", "text": text}):
+            print("Clipboard text sent to Windows.", flush=True)
+        else:
+            print("Clipboard text was not sent. Try the hotkey after reconnecting.", flush=True)
 
     def should_quit(self):
         return self.hotkey.issubset(self.pressed)
@@ -253,10 +285,17 @@ class MacSender:
         token = key_to_hotkey_token(key)
         if token:
             self.pressed.add(token)
+        if self.clipboard_trigger is not None and token == self.clipboard_trigger:
+            return
         if self.should_quit():
             print("Stop hotkey pressed.", flush=True)
             self.stop_event.set()
             return False
+
+        if token and token not in HOTKEY_DISPLAY_ORDER and self.pressed == self.clipboard_hotkey:
+            self.clipboard_trigger = token
+            self.clipboard_requested.set()
+            return
 
         if self.rotate_armed and self.should_rotate_android():
             self.rotate_armed = False
@@ -274,6 +313,9 @@ class MacSender:
             self.pressed.discard(token)
         if not self.should_rotate_android():
             self.rotate_armed = True
+        if self.clipboard_trigger is not None and token == self.clipboard_trigger:
+            self.clipboard_trigger = None
+            return
         payload = key_to_payload(key)
         if payload:
             self.send_json({"device": "keyboard", "action": "release", "key": payload})
@@ -322,6 +364,8 @@ class MacSender:
         if self.forward_mouse:
             print(f"Forwarding Mac mouse to {self.target_name}.", flush=True)
         print(f"Stop hotkey: {'+'.join(sorted(self.hotkey))}", flush=True)
+        if self.clipboard_hotkey:
+            print(f"Send clipboard: {format_hotkey(self.clipboard_hotkey)}", flush=True)
 
         mouse_listener = None
         if self.forward_mouse:
@@ -333,24 +377,30 @@ class MacSender:
             )
             mouse_listener.start()
 
-        with keyboard.Listener(
-            on_press=self.on_press,
-            on_release=self.on_release,
-            suppress=self.suppress_keyboard,
-        ) as listener:
-            listener.join()
-
-        if mouse_listener:
-            mouse_listener.stop()
-
-        self.close_socket()
+        try:
+            with keyboard.Listener(
+                on_press=self.on_press,
+                on_release=self.on_release,
+                suppress=self.suppress_keyboard,
+            ) as listener:
+                # Read the pasteboard on the main thread, outside the keyboard event tap.
+                while self.clipboard_hotkey and listener.is_alive() and not self.stop_event.is_set():
+                    if self.clipboard_requested.wait(0.1):
+                        self.clipboard_requested.clear()
+                        self.send_clipboard()
+                listener.join()
+        finally:
+            self.stop_event.set()
+            if mouse_listener:
+                mouse_listener.stop()
+            self.close_socket()
 
 
 class HotkeyRecorder(tk.Toplevel):
-    def __init__(self, parent, initial_hotkey, default_hotkey, title="Record Hotkey"):
+    def __init__(self, parent, initial_hotkey, default_hotkey, title, validate=None):
         super().__init__(parent)
         self.parent = parent
-        self.title("Record Hotkey")
+        self.title(title)
         self.geometry("420x220")
         self.resizable(False, False)
         self.transient(parent)
@@ -360,16 +410,17 @@ class HotkeyRecorder(tk.Toplevel):
         self.recorded_tokens = set(initial_hotkey)
         self.default_hotkey = set(default_hotkey)
         self.dialog_title = title
+        self.validate = validate
         self.result = None
+        self.key_events = queue.SimpleQueue()
 
         self.display_var = tk.StringVar(value=format_hotkey(self.recorded_tokens))
         self.status_var = tk.StringVar(value="Press the key combination you want to use.")
 
         self.create_widgets()
         self.protocol("WM_DELETE_WINDOW", self.cancel)
-        self.bind("<KeyPress>", self.on_key_press)
-        self.bind("<KeyRelease>", self.on_key_release)
         self.focus_force()
+        self.read_keys_job = self.after(20, self.read_keys)
 
     def create_widgets(self):
         root = ttk.Frame(self, padding=18)
@@ -391,19 +442,16 @@ class HotkeyRecorder(tk.Toplevel):
         ttk.Button(buttons, text="Cancel", command=self.cancel).grid(row=0, column=2, padx=(0, 8), ipadx=8, ipady=6)
         ttk.Button(buttons, text="✓ Save", command=self.save).grid(row=0, column=3, ipadx=12, ipady=6)
 
-    def on_key_press(self, event):
-        token = tk_keysym_to_hotkey_token(event.keysym)
-        if not token:
-            return
-
-        self.active_tokens.add(token)
-        self.recorded_tokens = set(self.active_tokens)
-        self.refresh_display()
-
-    def on_key_release(self, event):
-        token = tk_keysym_to_hotkey_token(event.keysym)
-        if token:
-            self.active_tokens.discard(token)
+    def read_keys(self):
+        while not self.key_events.empty():
+            token, pressed = self.key_events.get_nowait()
+            if pressed and token not in self.active_tokens:
+                self.active_tokens.add(token)
+                self.recorded_tokens = set(self.active_tokens)
+                self.refresh_display()
+            elif not pressed:
+                self.active_tokens.discard(token)
+        self.read_keys_job = self.after(20, self.read_keys)
 
     def refresh_display(self):
         if self.recorded_tokens:
@@ -419,9 +467,18 @@ class HotkeyRecorder(tk.Toplevel):
         self.refresh_display()
 
     def save(self):
+        if self.active_tokens:
+            self.status_var.set("Release the keys, then Save.")
+            return
         if not self.recorded_tokens:
             messagebox.showerror("Record Hotkey", "Please press a key combination first.")
             return
+        if self.validate:
+            try:
+                self.validate(self.recorded_tokens)
+            except ValueError as exc:
+                messagebox.showerror(self.dialog_title, str(exc), parent=self)
+                return
         self.result = set(self.recorded_tokens)
         self.close()
 
@@ -430,6 +487,7 @@ class HotkeyRecorder(tk.Toplevel):
         self.close()
 
     def close(self):
+        self.after_cancel(self.read_keys_job)
         self.grab_release()
         self.destroy()
 
@@ -438,8 +496,8 @@ class MacGui(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("CarrotKeyboard Mac")
-        self.geometry("760x660")
-        self.minsize(700, 620)
+        self.geometry("760x700")
+        self.minsize(700, 660)
 
         self.process = None
         self.output_queue = queue.Queue()
@@ -447,6 +505,7 @@ class MacGui(tk.Tk):
         config_windows_hotkey = self.config.get("windows_hotkey", DEFAULT_WINDOWS_HOTKEY)
         config_android_hotkey = self.config.get("android_hotkey", DEFAULT_ANDROID_HOTKEY)
         config_android_rotate_hotkey = self.config.get("android_rotate_hotkey", DEFAULT_ANDROID_ROTATE_HOTKEY)
+        config_clipboard_hotkey = self.config.get("clipboard_hotkey", DEFAULT_CLIPBOARD_HOTKEY)
         try:
             windows_hotkey_tokens = parse_hotkey(config_windows_hotkey)
         except ValueError:
@@ -462,6 +521,12 @@ class MacGui(tk.Tk):
         except ValueError:
             config_android_rotate_hotkey = DEFAULT_ANDROID_ROTATE_HOTKEY
             android_rotate_hotkey_tokens = parse_hotkey(DEFAULT_ANDROID_ROTATE_HOTKEY)
+        try:
+            clipboard_hotkey_tokens = parse_hotkey(config_clipboard_hotkey)
+            validate_clipboard_hotkey(clipboard_hotkey_tokens)
+        except ValueError:
+            config_clipboard_hotkey = DEFAULT_CLIPBOARD_HOTKEY
+            clipboard_hotkey_tokens = parse_hotkey(config_clipboard_hotkey)
 
         self.target_var = tk.StringVar(value=self.config.get("target", "Windows PC"))
         self.windows_host_var = tk.StringVar(value=self.config.get("windows_host", self.config.get("host", "")))
@@ -477,11 +542,13 @@ class MacGui(tk.Tk):
         self.android_hotkey_display_var = tk.StringVar(value=format_hotkey(android_hotkey_tokens))
         self.android_rotate_hotkey_var = tk.StringVar(value=config_android_rotate_hotkey)
         self.android_rotate_hotkey_display_var = tk.StringVar(value=format_hotkey(android_rotate_hotkey_tokens))
+        self.clipboard_hotkey_var = tk.StringVar(value=config_clipboard_hotkey)
+        self.clipboard_hotkey_display_var = tk.StringVar(value=format_hotkey(clipboard_hotkey_tokens))
         self.status_var = tk.StringVar(value="Stopped")
         self.gui_pressed = set()
         self.hotkey_armed = True
         self.hotkey_listener = None
-        self.recording_hotkey = False
+        self.hotkey_recorder = None
 
         self.create_widgets()
         self.bind_config_saves()
@@ -498,7 +565,7 @@ class MacGui(tk.Tk):
         root = ttk.Frame(self, padding=16)
         root.pack(fill="both", expand=True)
         root.columnconfigure(1, weight=1)
-        root.rowconfigure(10, weight=1)
+        root.rowconfigure(11, weight=1)
 
         ttk.Label(root, text="CarrotKeyboard Mac", font=("TkDefaultFont", 18, "bold")).grid(
             row=0, column=0, columnspan=3, sticky="w"
@@ -546,60 +613,34 @@ class MacGui(tk.Tk):
             command=self.save_current_config,
         ).pack(side="left", padx=(16, 0))
 
-        ttk.Label(root, text="Windows hotkey").grid(row=6, column=0, sticky="w", pady=4)
-        windows_hotkey_frame = ttk.Frame(root)
-        windows_hotkey_frame.grid(row=6, column=1, columnspan=2, sticky="ew", pady=4)
-        windows_hotkey_frame.columnconfigure(0, weight=1)
-        ttk.Label(
-            windows_hotkey_frame,
-            textvariable=self.windows_hotkey_display_var,
-            font=("TkDefaultFont", 13, "bold"),
-            relief="sunken",
-            padding=(10, 6),
-        ).grid(row=0, column=0, sticky="ew")
-        ttk.Button(windows_hotkey_frame, text="● Record", command=self.record_windows_hotkey).grid(
-            row=0, column=1, padx=(8, 0), ipadx=8, ipady=3
+        hotkey_rows = (
+            ("Windows hotkey", self.windows_hotkey_display_var, self.record_windows_hotkey),
+            ("Android hotkey", self.android_hotkey_display_var, self.record_android_hotkey),
+            ("Android rotate hotkey", self.android_rotate_hotkey_display_var, self.record_android_rotate_hotkey),
+            ("Send clipboard to Windows", self.clipboard_hotkey_display_var, self.record_clipboard_hotkey),
         )
-
-        ttk.Label(root, text="Android hotkey").grid(row=7, column=0, sticky="w", pady=4)
-        android_hotkey_frame = ttk.Frame(root)
-        android_hotkey_frame.grid(row=7, column=1, columnspan=2, sticky="ew", pady=4)
-        android_hotkey_frame.columnconfigure(0, weight=1)
-        ttk.Label(
-            android_hotkey_frame,
-            textvariable=self.android_hotkey_display_var,
-            font=("TkDefaultFont", 13, "bold"),
-            relief="sunken",
-            padding=(10, 6),
-        ).grid(row=0, column=0, sticky="ew")
-        ttk.Button(android_hotkey_frame, text="● Record", command=self.record_android_hotkey).grid(
-            row=0, column=1, padx=(8, 0), ipadx=8, ipady=3
-        )
-
-        ttk.Label(root, text="Android rotate hotkey").grid(row=8, column=0, sticky="w", pady=4)
-        android_rotate_hotkey_frame = ttk.Frame(root)
-        android_rotate_hotkey_frame.grid(row=8, column=1, columnspan=2, sticky="ew", pady=4)
-        android_rotate_hotkey_frame.columnconfigure(0, weight=1)
-        ttk.Label(
-            android_rotate_hotkey_frame,
-            textvariable=self.android_rotate_hotkey_display_var,
-            font=("TkDefaultFont", 13, "bold"),
-            relief="sunken",
-            padding=(10, 6),
-        ).grid(row=0, column=0, sticky="ew")
-        ttk.Button(android_rotate_hotkey_frame, text="● Record", command=self.record_android_rotate_hotkey).grid(
-            row=0, column=1, padx=(8, 0), ipadx=8, ipady=3
-        )
+        for row, (label, display, record) in enumerate(hotkey_rows, start=6):
+            ttk.Label(root, text=label).grid(row=row, column=0, sticky="w", pady=4, padx=(0, 8))
+            frame = ttk.Frame(root)
+            frame.grid(row=row, column=1, columnspan=2, sticky="ew", pady=4)
+            frame.columnconfigure(0, weight=1)
+            ttk.Label(
+                frame, textvariable=display, font=("TkDefaultFont", 13, "bold"),
+                relief="sunken", padding=(10, 6),
+            ).grid(row=0, column=0, sticky="ew")
+            ttk.Button(frame, text="● Record", command=record).grid(
+                row=0, column=1, padx=(8, 0), ipadx=8, ipady=3
+            )
 
         ttk.Label(root, textvariable=self.status_var).grid(
-            row=9, column=0, columnspan=3, sticky="w", pady=(8, 8)
+            row=10, column=0, columnspan=3, sticky="w", pady=(8, 8)
         )
 
         self.log_text = tk.Text(root, height=9, wrap="word", state="disabled")
-        self.log_text.grid(row=10, column=0, columnspan=3, sticky="nsew")
+        self.log_text.grid(row=11, column=0, columnspan=3, sticky="nsew")
 
         buttons = ttk.Frame(root)
-        buttons.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        buttons.grid(row=12, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         buttons.columnconfigure(0, weight=1)
         self.windows_button = ttk.Button(
             buttons,
@@ -655,6 +696,14 @@ class MacGui(tk.Tk):
         command += ["--hotkey", serialize_hotkey(hotkey)]
         if rotate_hotkey:
             command += ["--rotate-hotkey", serialize_hotkey(rotate_hotkey)]
+        if target == "Windows PC":
+            value = self.clipboard_hotkey_var.get()
+            try:
+                self.validate_gui_clipboard_hotkey(parse_hotkey(value))
+            except ValueError as exc:
+                self.append_log(f"Clipboard hotkey disabled. {exc}")
+                value = ""
+            command += ["--clipboard-hotkey", value]
         return command
 
     def bind_config_saves(self):
@@ -666,6 +715,7 @@ class MacGui(tk.Tk):
             self.windows_hotkey_var,
             self.android_hotkey_var,
             self.android_rotate_hotkey_var,
+            self.clipboard_hotkey_var,
             self.suppress_keyboard_var,
             self.forward_mouse_var,
             self.suppress_mouse_var,
@@ -686,6 +736,7 @@ class MacGui(tk.Tk):
             "windows_hotkey": self.windows_hotkey_var.get(),
             "android_hotkey": self.android_hotkey_var.get(),
             "android_rotate_hotkey": self.android_rotate_hotkey_var.get(),
+            "clipboard_hotkey": self.clipboard_hotkey_var.get(),
         }
 
     def save_current_config(self):
@@ -695,7 +746,7 @@ class MacGui(tk.Tk):
             self.append_log(f"Could not save config: {exc}")
 
     def maybe_auto_start(self):
-        if not self.auto_start_var.get():
+        if self.hotkey_recorder or not self.auto_start_var.get():
             return
         if self.process and self.process.poll() is None:
             return
@@ -710,67 +761,74 @@ class MacGui(tk.Tk):
             return self.android_host_var.get().strip()
         return self.windows_host_var.get().strip()
 
-    def set_windows_hotkey(self, tokens):
-        self.windows_hotkey_var.set(serialize_hotkey(tokens))
-        self.windows_hotkey_display_var.set(format_hotkey(tokens))
-        self.gui_pressed.clear()
-        self.hotkey_armed = True
-        self.save_current_config()
-
-    def set_android_hotkey(self, tokens):
-        self.android_hotkey_var.set(serialize_hotkey(tokens))
-        self.android_hotkey_display_var.set(format_hotkey(tokens))
-        self.gui_pressed.clear()
-        self.hotkey_armed = True
-        self.save_current_config()
-
-    def set_android_rotate_hotkey(self, tokens):
-        self.android_rotate_hotkey_var.set(serialize_hotkey(tokens))
-        self.android_rotate_hotkey_display_var.set(format_hotkey(tokens))
-        self.gui_pressed.clear()
-        self.hotkey_armed = True
-        self.save_current_config()
-
     def record_windows_hotkey(self):
         self.record_target_hotkey(
             self.windows_hotkey_var,
-            self.set_windows_hotkey,
+            self.windows_hotkey_display_var,
             DEFAULT_WINDOWS_HOTKEY,
             "Record Windows Hotkey",
+            self.validate_target_hotkey,
         )
 
     def record_android_hotkey(self):
         self.record_target_hotkey(
             self.android_hotkey_var,
-            self.set_android_hotkey,
+            self.android_hotkey_display_var,
             DEFAULT_ANDROID_HOTKEY,
             "Record Android Hotkey",
+            self.validate_target_hotkey,
         )
 
     def record_android_rotate_hotkey(self):
         self.record_target_hotkey(
             self.android_rotate_hotkey_var,
-            self.set_android_rotate_hotkey,
+            self.android_rotate_hotkey_display_var,
             DEFAULT_ANDROID_ROTATE_HOTKEY,
             "Record Android Rotate Hotkey",
         )
 
-    def record_target_hotkey(self, variable, setter, default_value, title):
+    def validate_gui_clipboard_hotkey(self, tokens):
+        validate_clipboard_hotkey(
+            tokens, parse_hotkey(self.windows_hotkey_var.get()), parse_hotkey(self.android_hotkey_var.get()),
+        )
+
+    def validate_target_hotkey(self, tokens):
+        validate_clipboard_hotkey(parse_hotkey(self.clipboard_hotkey_var.get()), tokens)
+
+    def record_clipboard_hotkey(self):
+        self.record_target_hotkey(
+            self.clipboard_hotkey_var,
+            self.clipboard_hotkey_display_var,
+            DEFAULT_CLIPBOARD_HOTKEY,
+            "Record Clipboard Hotkey",
+            self.validate_gui_clipboard_hotkey,
+        )
+
+    def record_target_hotkey(self, variable, display, default_value, title, validate=None):
         try:
             current_hotkey = parse_hotkey(variable.get())
         except ValueError:
             current_hotkey = parse_hotkey(default_value)
         default_hotkey = parse_hotkey(default_value)
 
-        self.recording_hotkey = True
-        recorder = HotkeyRecorder(self, current_hotkey, default_hotkey, title)
-        self.wait_window(recorder)
-        self.recording_hotkey = False
-        self.gui_pressed.clear()
-        self.hotkey_armed = True
+        resume_target = None
+        if self.process and self.process.poll() is None:
+            resume_target = self.target_var.get()
+            self.stop_process()
 
+        recorder = HotkeyRecorder(self, current_hotkey, default_hotkey, title, validate)
+        self.hotkey_recorder = recorder
+        try:
+            self.wait_window(recorder)
+        finally:
+            self.hotkey_recorder = None
+            self.gui_pressed.clear()
+            self.hotkey_armed = True
         if recorder.result:
-            setter(recorder.result)
+            variable.set(serialize_hotkey(recorder.result))
+            display.set(format_hotkey(recorder.result))
+        if resume_target:
+            self.toggle_target(resume_target)
 
     def toggle_target(self, target):
         if self.process and self.process.poll() is None:
@@ -795,7 +853,7 @@ class MacGui(tk.Tk):
             text=True,
             bufsize=1,
         )
-        threading.Thread(target=self.read_process_output, daemon=True).start()
+        threading.Thread(target=self.read_process_output, args=(self.process,), daemon=True).start()
         self.status_var.set(f"Running: {target}")
         self.update_target_buttons()
 
@@ -808,10 +866,13 @@ class MacGui(tk.Tk):
         self.hotkey_listener.start()
 
     def on_gui_hotkey_press(self, key):
-        if self.recording_hotkey:
+        token = key_to_hotkey_token(key)
+        recorder = self.hotkey_recorder
+        if recorder is not None:
+            if token:
+                recorder.key_events.put((token, True))
             return
 
-        token = key_to_hotkey_token(key)
         if token:
             self.gui_pressed.add(token)
 
@@ -832,10 +893,13 @@ class MacGui(tk.Tk):
             self.after(0, lambda: self.toggle_target("Android Phone"))
 
     def on_gui_hotkey_release(self, key):
-        if self.recording_hotkey:
+        token = key_to_hotkey_token(key)
+        recorder = self.hotkey_recorder
+        if recorder is not None:
+            if token:
+                recorder.key_events.put((token, False))
             return
 
-        token = key_to_hotkey_token(key)
         if token:
             self.gui_pressed.discard(token)
 
@@ -864,22 +928,21 @@ class MacGui(tk.Tk):
         self.update_target_buttons()
         self.append_log("Stopped.")
 
-    def read_process_output(self):
-        if not self.process or not self.process.stdout:
-            return
-        for line in self.process.stdout:
-            self.output_queue.put(line.rstrip())
-        code = self.process.wait()
-        self.output_queue.put(f"Process exited with code {code}.")
+    def read_process_output(self, process):
+        with process.stdout:
+            for line in process.stdout:
+                self.output_queue.put((process, line.rstrip(), False))
+        code = process.wait()
+        self.output_queue.put((process, f"Process exited with code {code}.", True))
 
     def drain_output(self):
         while True:
             try:
-                line = self.output_queue.get_nowait()
+                process, line, exited = self.output_queue.get_nowait()
             except queue.Empty:
                 break
             self.append_log(line)
-            if line.startswith("Process exited"):
+            if exited and process is self.process:
                 self.process = None
                 self.status_var.set("Stopped")
                 self.update_target_buttons()
@@ -925,6 +988,10 @@ def parse_args():
         default="",
         help="Android-only hotkey that toggles phone orientation while Android sender is active.",
     )
+    parser.add_argument(
+        "--clipboard-hotkey",
+        help=f"Windows clipboard hotkey (default: {DEFAULT_CLIPBOARD_HOTKEY}). Use an empty value to disable.",
+    )
     parser.add_argument("--target", default="Windows PC", help="Target label used in logs.")
     return parser.parse_args()
 
@@ -945,6 +1012,17 @@ def main():
         except ValueError as exc:
             print(f"Invalid rotate hotkey: {exc}")
             sys.exit(1)
+        clipboard_hotkey = set()
+        if args.target == "Windows PC" and args.clipboard_hotkey != "":
+            try:
+                clipboard_hotkey = parse_hotkey(args.clipboard_hotkey or DEFAULT_CLIPBOARD_HOTKEY)
+                validate_clipboard_hotkey(clipboard_hotkey, hotkey)
+            except ValueError as exc:
+                if args.clipboard_hotkey is not None:
+                    print(f"Invalid clipboard hotkey: {exc}")
+                    sys.exit(1)
+                print(f"Clipboard hotkey disabled. {exc}", flush=True)
+                clipboard_hotkey = set()
         MacSender(
             args.host,
             args.port,
@@ -954,6 +1032,7 @@ def main():
             hotkey=hotkey,
             target_name=args.target,
             rotate_hotkey=rotate_hotkey,
+            clipboard_hotkey=clipboard_hotkey,
         ).run()
         return
 
