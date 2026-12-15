@@ -205,4 +205,6 @@ Hoặc bấm lại nút target đang chạy trong GUI.
 - Tool dùng cổng TCP `50505`.
 - Cấu hình Mac được lưu tại `~/Library/Application Support/CarrotKeyboard/config.json`.
 - Hai máy cần ở cùng mạng LAN và Windows Firewall cần cho phép kết nối vào.
-- Tool phát lại phím và chuột bằng thư viện `pynput`, phù hợp cho nhập liệu thường, hotkey, phím điều hướng, di chuyển chuột, click và scroll.
+- Mac đưa event vào hàng đợi gửi riêng, nên reconnect hoặc mạng chậm không chặn hook bàn phím. Mouse move được gộp và chỉ gửi vị trí mới nhất.
+- Windows phát lại bàn phím, click và scroll bằng Win32 `SendInput`, đặt vị trí chuột bằng Win32 `SetCursorPos`, đồng thời cập nhật clipboard trực tiếp bằng Win32 Clipboard API. `pynput` được giữ làm fallback.
+- Giao thức vẫn là TCP JSON-line để giữ tương thích giữa Windows và Android; socket bật `TCP_NODELAY` để gửi event ngay.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import ctypes
 import json
 import os
 import queue
@@ -7,7 +8,9 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
+from ctypes import wintypes
 from tkinter import messagebox, ttk
 
 try:
@@ -89,6 +92,244 @@ MAC_TO_WINDOWS_KEY = {
     "cmd_r": "ctrl_r",
 }
 
+WIN32_SPECIAL_KEYS = {
+    "alt": 0x12,
+    "alt_l": 0xA4,
+    "alt_r": 0xA5,
+    "backspace": 0x08,
+    "caps_lock": 0x14,
+    "cmd": 0x11,
+    "cmd_l": 0xA2,
+    "cmd_r": 0xA3,
+    "ctrl": 0x11,
+    "ctrl_l": 0xA2,
+    "ctrl_r": 0xA3,
+    "delete": 0x2E,
+    "down": 0x28,
+    "end": 0x23,
+    "enter": 0x0D,
+    "esc": 0x1B,
+    "home": 0x24,
+    "insert": 0x2D,
+    "left": 0x25,
+    "menu": 0x5D,
+    "num_lock": 0x90,
+    "page_down": 0x22,
+    "page_up": 0x21,
+    "pause": 0x13,
+    "print_screen": 0x2C,
+    "right": 0x27,
+    "scroll_lock": 0x91,
+    "shift": 0x10,
+    "shift_l": 0xA0,
+    "shift_r": 0xA1,
+    "space": 0x20,
+    "tab": 0x09,
+    "up": 0x26,
+}
+WIN32_SPECIAL_KEYS.update({f"f{number}": 0x6F + number for number in range(1, 13)})
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_XDOWN = 0x0080
+MOUSEEVENTF_XUP = 0x0100
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x1000
+WHEEL_DELTA = 120
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+WIN32_MOUSE_BUTTONS = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+    "x1": (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+    "x2": (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+}
+
+
+if sys.platform == "win32":
+    ULONG_PTR = wintypes.WPARAM
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = (
+            ("dx", wintypes.LONG),
+            ("dy", wintypes.LONG),
+            ("mouseData", wintypes.DWORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        )
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = (
+            ("wVk", wintypes.WORD),
+            ("wScan", wintypes.WORD),
+            ("dwFlags", wintypes.DWORD),
+            ("time", wintypes.DWORD),
+            ("dwExtraInfo", ULONG_PTR),
+        )
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = (
+            ("uMsg", wintypes.DWORD),
+            ("wParamL", wintypes.WORD),
+            ("wParamH", wintypes.WORD),
+        )
+
+    class INPUT_UNION(ctypes.Union):
+        _fields_ = (
+            ("mi", MOUSEINPUT),
+            ("ki", KEYBDINPUT),
+            ("hi", HARDWAREINPUT),
+        )
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("value",)
+        _fields_ = (("type", wintypes.DWORD), ("value", INPUT_UNION))
+
+    INPUT_SIZE = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+
+
+class NativeKeyboard:
+    def __init__(self):
+        if ctypes.sizeof(INPUT) != INPUT_SIZE:
+            raise RuntimeError(
+                f"Invalid Win32 INPUT size: {ctypes.sizeof(INPUT)} (expected {INPUT_SIZE})."
+            )
+        self.user32 = ctypes.windll.user32
+        self.user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+        self.user32.SendInput.restype = wintypes.UINT
+        self.user32.VkKeyScanW.argtypes = (wintypes.WCHAR,)
+        self.user32.VkKeyScanW.restype = ctypes.c_short
+
+    def send_input(self, vk=0, scan=0, flags=0):
+        event = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, scan, flags, 0, 0))
+        if self.user32.SendInput(1, ctypes.byref(event), INPUT_SIZE) != 1:
+            raise ctypes.WinError()
+
+    def payload_identity(self, payload):
+        if payload.get("type") == "special":
+            vk = WIN32_SPECIAL_KEYS.get(payload.get("name"))
+            return ("vk", vk) if vk is not None else None
+
+        if payload.get("type") != "char":
+            return None
+        char = payload.get("char")
+        if not isinstance(char, str) or not char:
+            return None
+        if len(char) == 1 and ord(char) < 128:
+            mapped = self.user32.VkKeyScanW(char)
+            if mapped != -1:
+                return "vk", mapped & 0xFF
+        units = tuple(
+            int.from_bytes(encoded[index:index + 2], "little")
+            for encoded in (char.encode("utf-16-le", errors="surrogatepass"),)
+            for index in range(0, len(encoded), 2)
+        )
+        return "unicode", units
+
+    def emit(self, identity, pressed):
+        kind, value = identity
+        key_up = 0 if pressed else KEYEVENTF_KEYUP
+        if kind == "vk":
+            self.send_input(vk=value, flags=key_up)
+            return
+        units = value if pressed else reversed(value)
+        for unit in units:
+            self.send_input(scan=unit, flags=KEYEVENTF_UNICODE | key_up)
+
+
+class NativeMouse:
+    def __init__(self):
+        if ctypes.sizeof(INPUT) != INPUT_SIZE:
+            raise RuntimeError(
+                f"Invalid Win32 INPUT size: {ctypes.sizeof(INPUT)} (expected {INPUT_SIZE})."
+            )
+        self.user32 = ctypes.windll.user32
+        self.user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+        self.user32.SendInput.restype = wintypes.UINT
+        self.user32.SetCursorPos.argtypes = (ctypes.c_int, ctypes.c_int)
+        self.user32.SetCursorPos.restype = wintypes.BOOL
+
+    def send_input(self, flags, mouse_data=0):
+        event = INPUT(
+            type=INPUT_MOUSE,
+            mi=MOUSEINPUT(0, 0, mouse_data & 0xFFFFFFFF, flags, 0, 0),
+        )
+        if self.user32.SendInput(1, ctypes.byref(event), INPUT_SIZE) != 1:
+            raise ctypes.WinError()
+
+    def set_position(self, x, y):
+        if not self.user32.SetCursorPos(int(x), int(y)):
+            raise ctypes.WinError()
+
+    def button(self, name, pressed):
+        down, up, mouse_data = WIN32_MOUSE_BUTTONS.get(name, WIN32_MOUSE_BUTTONS["left"])
+        self.send_input(down if pressed else up, mouse_data)
+
+    def scroll(self, dx, dy):
+        if dy:
+            self.send_input(MOUSEEVENTF_WHEEL, int(dy) * WHEEL_DELTA)
+        if dx:
+            self.send_input(MOUSEEVENTF_HWHEEL, int(dx) * WHEEL_DELTA)
+
+
+def set_windows_clipboard(text):
+    if sys.platform != "win32":
+        raise OSError("Windows clipboard is only available on Windows.")
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GlobalAlloc.argtypes = (wintypes.UINT, ctypes.c_size_t)
+    kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+    kernel32.GlobalLock.argtypes = (wintypes.HGLOBAL,)
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = (wintypes.HGLOBAL,)
+    kernel32.GlobalFree.argtypes = (wintypes.HGLOBAL,)
+    user32.SetClipboardData.argtypes = (wintypes.UINT, wintypes.HANDLE)
+    user32.SetClipboardData.restype = wintypes.HANDLE
+
+    encoded = text.encode("utf-16-le") + b"\0\0"
+    handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
+    if not handle:
+        raise ctypes.WinError()
+    clipboard_open = False
+    try:
+        pointer = kernel32.GlobalLock(handle)
+        if not pointer:
+            raise ctypes.WinError()
+        try:
+            ctypes.memmove(pointer, encoded, len(encoded))
+        finally:
+            kernel32.GlobalUnlock(handle)
+
+        for _ in range(10):
+            if user32.OpenClipboard(None):
+                clipboard_open = True
+                break
+            time.sleep(0.01)
+        if not clipboard_open:
+            raise ctypes.WinError()
+        if not user32.EmptyClipboard():
+            raise ctypes.WinError()
+        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+            raise ctypes.WinError()
+        handle = None
+    finally:
+        if clipboard_open:
+            user32.CloseClipboard()
+        if handle:
+            kernel32.GlobalFree(handle)
+
 
 def get_lan_ip():
     try:
@@ -157,8 +398,20 @@ class WindowsReceiver:
     def __init__(self, host, port):
         self.host = host
         self.port = int(port)
-        self.keyboard_controller = keyboard.Controller()
-        self.mouse_controller = mouse.Controller()
+        self.native_keyboard = None
+        if sys.platform == "win32":
+            try:
+                self.native_keyboard = NativeKeyboard()
+            except Exception as exc:
+                print(f"Native keyboard unavailable; using pynput fallback: {exc}", flush=True)
+        self.native_mouse = None
+        if sys.platform == "win32":
+            try:
+                self.native_mouse = NativeMouse()
+            except Exception as exc:
+                print(f"Native mouse unavailable; using pynput fallback: {exc}", flush=True)
+        self.keyboard_controller = None if self.native_keyboard else keyboard.Controller()
+        self.mouse_controller = None if self.native_mouse else mouse.Controller()
         self.pressed_keys = set()
         self.pressed_buttons = set()
         self.screen_width, self.screen_height = get_screen_size()
@@ -166,14 +419,20 @@ class WindowsReceiver:
     def release_all(self):
         for key in list(self.pressed_keys):
             try:
-                self.keyboard_controller.release(key)
+                if self.native_keyboard:
+                    self.native_keyboard.emit(key, False)
+                else:
+                    self.keyboard_controller.release(key)
             except Exception:
                 pass
             self.pressed_keys.discard(key)
 
         for button in list(self.pressed_buttons):
             try:
-                self.mouse_controller.release(button)
+                if self.native_mouse:
+                    self.native_mouse.button(button, False)
+                else:
+                    self.mouse_controller.release(button)
             except Exception:
                 pass
             self.pressed_buttons.discard(button)
@@ -195,46 +454,33 @@ class WindowsReceiver:
         try:
             if len(text.encode("utf-8")) > MAX_CLIPBOARD_BYTES:
                 return
-
-            # Console input keeps the received text out of the PowerShell command.
-            script = (
-                "$ErrorActionPreference = 'Stop'; "
-                "Add-Type -AssemblyName System.Windows.Forms; "
-                "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); "
-                "$text = [Console]::In.ReadToEnd(); "
-                "[Windows.Forms.Clipboard]::SetText($text, [Windows.Forms.TextDataFormat]::UnicodeText)"
-            )
-            powershell = os.path.join(
-                os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
-            )
             windows_text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
-            subprocess.run(
-                [powershell, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
-                input=windows_text.encode("utf-8"),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                timeout=5,
-                check=True,
-            )
-        except (OSError, UnicodeError, subprocess.SubprocessError):
+            set_windows_clipboard(windows_text)
+        except (OSError, UnicodeError):
             print("Could not update the Windows clipboard. Try the hotkey again.", flush=True)
             return
 
         print("Windows clipboard updated.", flush=True)
 
     def handle_keyboard_event(self, event):
-        key = payload_to_key(event.get("key", {}))
+        payload = event.get("key", {})
+        key = self.native_keyboard.payload_identity(payload) if self.native_keyboard else payload_to_key(payload)
         if key is None:
             return
 
         action = event.get("action")
         try:
             if action == "press":
-                self.keyboard_controller.press(key)
+                if self.native_keyboard:
+                    self.native_keyboard.emit(key, True)
+                else:
+                    self.keyboard_controller.press(key)
                 self.pressed_keys.add(key)
             elif action == "release":
-                self.keyboard_controller.release(key)
+                if self.native_keyboard:
+                    self.native_keyboard.emit(key, False)
+                else:
+                    self.keyboard_controller.release(key)
                 self.pressed_keys.discard(key)
         except Exception as exc:
             print(f"Could not replay key {event}: {exc}", flush=True)
@@ -242,23 +488,41 @@ class WindowsReceiver:
     def handle_mouse_event(self, event):
         action = event.get("action")
         try:
-            if action in {"move", "press", "release"}:
+            if action in {"move", "press", "release"} or (
+                action == "scroll" and "x_ratio" in event and "y_ratio" in event
+            ):
                 x_ratio = float(event.get("x_ratio", 0.0))
                 y_ratio = float(event.get("y_ratio", 0.0))
                 x = round(max(0.0, min(1.0, x_ratio)) * (self.screen_width - 1))
                 y = round(max(0.0, min(1.0, y_ratio)) * (self.screen_height - 1))
-                self.mouse_controller.position = (x, y)
+                if self.native_mouse:
+                    self.native_mouse.set_position(x, y)
+                else:
+                    self.mouse_controller.position = (x, y)
 
             if action == "press":
-                button = payload_to_button(event.get("button"))
-                self.mouse_controller.press(button)
+                button = event.get("button") or "left"
+                if self.native_mouse:
+                    self.native_mouse.button(button, True)
+                else:
+                    button = payload_to_button(button)
+                    self.mouse_controller.press(button)
                 self.pressed_buttons.add(button)
             elif action == "release":
-                button = payload_to_button(event.get("button"))
-                self.mouse_controller.release(button)
+                button = event.get("button") or "left"
+                if self.native_mouse:
+                    self.native_mouse.button(button, False)
+                else:
+                    button = payload_to_button(button)
+                    self.mouse_controller.release(button)
                 self.pressed_buttons.discard(button)
             elif action == "scroll":
-                self.mouse_controller.scroll(int(event.get("dx", 0)), int(event.get("dy", 0)))
+                dx = int(event.get("dx", 0))
+                dy = int(event.get("dy", 0))
+                if self.native_mouse:
+                    self.native_mouse.scroll(dx, dy)
+                else:
+                    self.mouse_controller.scroll(dx, dy)
         except Exception as exc:
             print(f"Could not replay mouse event {event}: {exc}", flush=True)
 
@@ -378,7 +642,7 @@ class WindowsGui(tk.Tk):
             text=True,
             bufsize=1,
         )
-        threading.Thread(target=self.read_process_output, daemon=True).start()
+        threading.Thread(target=self.read_process_output, args=(self.process,), daemon=True).start()
         self.status_var.set("Running")
         self.toggle_button.configure(text="■ Stop")
 
@@ -394,12 +658,12 @@ class WindowsGui(tk.Tk):
         self.toggle_button.configure(text="▶ Start")
         self.append_log("Stopped.")
 
-    def read_process_output(self):
-        if not self.process or not self.process.stdout:
+    def read_process_output(self, process):
+        if not process.stdout:
             return
-        for line in self.process.stdout:
+        for line in process.stdout:
             self.output_queue.put(line.rstrip())
-        code = self.process.wait()
+        code = process.wait()
         self.output_queue.put(f"Process exited with code {code}.")
 
     def drain_output(self):

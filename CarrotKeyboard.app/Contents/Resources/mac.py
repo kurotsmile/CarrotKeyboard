@@ -208,6 +208,10 @@ class MacSender:
         self.clipboard_requested = threading.Event()
         self.sock = None
         self.send_lock = threading.Lock()
+        self.event_queue = queue.Queue()
+        self.mouse_move_lock = threading.Lock()
+        self.latest_mouse_move = None
+        self.network_thread = None
         self.stop_event = threading.Event()
         self.pressed = set()
         self.rotate_armed = True
@@ -227,7 +231,7 @@ class MacSender:
                 print(f"Waiting for {self.target_name} {self.host}:{self.port} ({exc})", flush=True)
                 time.sleep(RECONNECT_DELAY)
 
-    def send_json(self, data):
+    def send_json_now(self, data):
         line = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
         with self.send_lock:
             if self.sock is None:
@@ -241,10 +245,57 @@ class MacSender:
                 except OSError:
                     pass
                 self.sock = None
-
-        print("Connection lost. Reconnecting...", flush=True)
-        self.connect()
         return False
+
+    def send_json(self, data):
+        queued = (time.monotonic(), data)
+        if data.get("device") == "mouse" and data.get("action") == "move":
+            with self.mouse_move_lock:
+                self.latest_mouse_move = queued
+        else:
+            if data.get("device") == "mouse":
+                # Click/scroll payloads carry their own current coordinates;
+                # an older pending move must not run after them.
+                with self.mouse_move_lock:
+                    self.latest_mouse_move = None
+            self.event_queue.put(queued)
+        return True
+
+    def next_queued_event(self):
+        try:
+            return self.event_queue.get(timeout=MOUSE_MOVE_INTERVAL)
+        except queue.Empty:
+            with self.mouse_move_lock:
+                event = self.latest_mouse_move
+                self.latest_mouse_move = None
+            return event
+
+    def network_loop(self):
+        # The initial connection is established before this worker starts, so
+        # the first events must never be treated as stale due to thread timing.
+        connected_at = 0.0
+        while not self.stop_event.is_set():
+            queued = self.next_queued_event()
+            if queued is None:
+                continue
+            created_at, data = queued
+            if data is None:
+                break
+            if created_at < connected_at:
+                continue
+            if self.send_json_now(data):
+                if data.get("device") == "clipboard":
+                    print("Clipboard text sent to Windows.", flush=True)
+                continue
+
+            print("Connection lost. Reconnecting...", flush=True)
+            self.connect()
+            if self.stop_event.is_set():
+                break
+            connected_at = time.monotonic()
+            with self.mouse_move_lock:
+                if self.latest_mouse_move and self.latest_mouse_move[0] < connected_at:
+                    self.latest_mouse_move = None
 
     def close_socket(self):
         with self.send_lock:
@@ -270,10 +321,7 @@ class MacSender:
             print("Could not read text from the Mac clipboard.", flush=True)
             return
 
-        if self.send_json({"device": "clipboard", "action": "set_text", "text": text}):
-            print("Clipboard text sent to Windows.", flush=True)
-        else:
-            print("Clipboard text was not sent. Try the hotkey after reconnecting.", flush=True)
+        self.send_json({"device": "clipboard", "action": "set_text", "text": text})
 
     def should_quit(self):
         return self.hotkey.issubset(self.pressed)
@@ -356,6 +404,8 @@ class MacSender:
                 "action": "scroll",
                 "dx": dx,
                 "dy": dy,
+                "x_ratio": max(0.0, min(1.0, x / self.screen_width)),
+                "y_ratio": max(0.0, min(1.0, y / self.screen_height)),
             }
         )
 
@@ -368,6 +418,8 @@ class MacSender:
         # lazily inside pynput's event-tap thread can stop that listener when
         # the first character key is pressed.
         hotkey_characters_by_keycode()
+        self.network_thread = threading.Thread(target=self.network_loop, name="network-sender", daemon=True)
+        self.network_thread.start()
 
         print(f"Forwarding Mac keyboard to {self.target_name}.", flush=True)
         if self.forward_mouse:
@@ -400,9 +452,12 @@ class MacSender:
                 listener.join()
         finally:
             self.stop_event.set()
+            self.event_queue.put((time.monotonic(), None))
             if mouse_listener:
                 mouse_listener.stop()
             self.close_socket()
+            if self.network_thread:
+                self.network_thread.join(timeout=2)
 
 
 class HotkeyRecorder(tk.Toplevel):
